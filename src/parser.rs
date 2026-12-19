@@ -392,6 +392,33 @@ fn parse_stream_data<'a>(
     Err(nom::Err::Error(nom::error::Error::new(input, nom::error::ErrorKind::Eof)))
 }
 
+/// Re-slice a stream object's payload using an already-resolved indirect
+/// `/Length`, verifying that `endstream` immediately follows (after whitespace).
+pub(crate) fn slice_stream_bytes_with_length(raw_object: &[u8], length: usize) -> Option<Vec<u8>> {
+    let (dict_body, Token::DictStart) = token(raw_object).ok()? else {
+        return None;
+    };
+    let (after_dict, _) = parse_dictionary(dict_body).ok()?;
+    let (after_kw, Token::StreamStart) = token(after_dict).ok()? else {
+        return None;
+    };
+    let body = if let Some(rest) = after_kw.strip_prefix(b"\r\n") {
+        rest
+    } else if let Some(rest) = after_kw.strip_prefix(b"\n") {
+        rest
+    } else if let Some(rest) = after_kw.strip_prefix(b"\r") {
+        rest
+    } else {
+        after_kw
+    };
+    let remaining = body.get(length..)?;
+    let trimmed = remaining.trim_ascii_start();
+    let (_, Token::StreamEnd) = token(trimmed).ok()? else {
+        return None;
+    };
+    Some(body[..length].to_vec())
+}
+
 /// Find the position of 'endstream' keyword in input.
 fn find_endstream(input: &[u8]) -> Option<usize> {
     let keyword = b"endstream";

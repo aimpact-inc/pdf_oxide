@@ -457,6 +457,7 @@ impl Pdf {
     /// )?;
     /// pdf.save("out.pdf")?;
     /// ```
+    #[cfg(feature = "html")]
     pub fn from_html_css(html: &str, css: &str, font_bytes: Vec<u8>) -> Result<Self> {
         Self::from_html_css_with_fonts(html, css, vec![("Body".to_string(), font_bytes)])
     }
@@ -480,6 +481,7 @@ impl Pdf {
     ///     ],
     /// )?;
     /// ```
+    #[cfg(feature = "html")]
     pub fn from_html_css_with_fonts(
         html: &str,
         css: &str,

@@ -765,6 +765,7 @@ impl WasmPdfDocument {
     }
 
     /// Convert the entire PDF to DOCX bytes (Uint8Array).
+    #[cfg(feature = "office")]
     #[wasm_bindgen(js_name = "toDocxBytes")]
     pub fn to_docx_bytes(&mut self) -> Result<Vec<u8>, JsValue> {
         self.inner
@@ -775,6 +776,7 @@ impl WasmPdfDocument {
     }
 
     /// Convert the entire PDF to PPTX bytes (Uint8Array).
+    #[cfg(feature = "office")]
     #[wasm_bindgen(js_name = "toPptxBytes")]
     pub fn to_pptx_bytes(&mut self) -> Result<Vec<u8>, JsValue> {
         self.inner
@@ -785,6 +787,7 @@ impl WasmPdfDocument {
     }
 
     /// Convert the entire PDF to XLSX bytes (Uint8Array).
+    #[cfg(feature = "office")]
     #[wasm_bindgen(js_name = "toXlsxBytes")]
     pub fn to_xlsx_bytes(&mut self) -> Result<Vec<u8>, JsValue> {
         self.inner
@@ -795,6 +798,7 @@ impl WasmPdfDocument {
     }
 
     /// Open a PDF from DOCX bytes.
+    #[cfg(feature = "office")]
     #[wasm_bindgen(js_name = "openFromDocxBytes")]
     pub fn open_from_docx_bytes(data: &[u8]) -> Result<WasmPdfDocument, JsValue> {
         let pdf_bytes = crate::converters::office::OfficeConverter::new()
@@ -810,6 +814,7 @@ impl WasmPdfDocument {
     }
 
     /// Open a PDF from PPTX bytes.
+    #[cfg(feature = "office")]
     #[wasm_bindgen(js_name = "openFromPptxBytes")]
     pub fn open_from_pptx_bytes(data: &[u8]) -> Result<WasmPdfDocument, JsValue> {
         let pdf_bytes = crate::converters::office::OfficeConverter::new()
@@ -825,6 +830,7 @@ impl WasmPdfDocument {
     }
 
     /// Open a PDF from XLSX bytes.
+    #[cfg(feature = "office")]
     #[wasm_bindgen(js_name = "openFromXlsxBytes")]
     pub fn open_from_xlsx_bytes(data: &[u8]) -> Result<WasmPdfDocument, JsValue> {
         let pdf_bytes = crate::converters::office::OfficeConverter::new()
@@ -4114,6 +4120,7 @@ impl WasmPdf {
     /// body text. The font must cover every codepoint used by `html` or
     /// unknown glyphs fall back to `.notdef`. See
     /// [`Self::from_html_css_with_fonts`] for a multi-font cascade.
+    #[cfg(feature = "html")]
     #[wasm_bindgen(js_name = "fromHtmlCss")]
     pub fn from_html_css(html: &str, css: &str, font_bytes: &[u8]) -> Result<WasmPdf, JsValue> {
         let pdf = crate::api::Pdf::from_html_css(html, css, font_bytes.to_vec())
@@ -4128,6 +4135,7 @@ impl WasmPdf {
     /// `font-family` that resolves to `fonts[i]` bytes. The first entry
     /// is the default used whenever a CSS `font-family` doesn't match a
     /// registered family.
+    #[cfg(feature = "html")]
     #[wasm_bindgen(js_name = "fromHtmlCssWithFonts")]
     pub fn from_html_css_with_fonts(
         html: &str,

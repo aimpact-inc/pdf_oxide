@@ -91,30 +91,7 @@ pub fn column_rects(
         .collect()
 }
 
-/// Distribute `lines` (heights in px) into `columns` columns of equal
-/// total height. Greedy fill: drop each line into the next column when
-/// the current one is full. Returns one Vec of line indices per column.
-pub fn distribute_lines_into_columns(
-    line_heights: &[f32],
-    columns: u32,
-    column_height_px: f32,
-) -> Vec<Vec<usize>> {
-    let mut out: Vec<Vec<usize>> = (0..columns).map(|_| Vec::new()).collect();
-    if columns == 0 {
-        return out;
-    }
-    let mut col_idx = 0usize;
-    let mut col_used = 0.0_f32;
-    for (i, &h) in line_heights.iter().enumerate() {
-        if col_used + h > column_height_px && col_idx + 1 < columns as usize {
-            col_idx += 1;
-            col_used = 0.0;
-        }
-        out[col_idx].push(i);
-        col_used += h;
-    }
-    out
-}
+pub use crate::writer::document_builder::distribute_lines_into_columns;
 
 // Helpers
 

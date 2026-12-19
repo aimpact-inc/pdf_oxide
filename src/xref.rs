@@ -551,13 +551,16 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
     log::debug!("parse_traditional_xref: Starting at offset {}", offset);
     reader.seek(SeekFrom::Start(offset))?;
 
-    // Read only until "trailer" or "startxref" instead of the entire remaining file.
-    // For linearized PDFs, the first xref may be near byte 0, and read_to_end would
-    // load the entire file (e.g., 375MB) just to parse an 8-entry xref table.
-    let lines = read_until_trailer(reader).map_err(|e| {
-        log::error!("Failed to read xref lines: {}", e);
+    // Read raw bytes until the trailer dictionary ends so binary strings and
+    // nested dictionaries inside classic trailers are parsed intact.
+    let raw = read_until_trailer_bytes(reader).map_err(|e| {
+        log::error!("Failed to read xref bytes: {}", e);
         Error::InvalidXref
     })?;
+    let trailer_pos = find_trailer_keyword(&raw);
+    let xref_bytes = trailer_pos.map_or(raw.as_slice(), |pos| &raw[..pos]);
+    let text = String::from_utf8_lossy(xref_bytes);
+    let lines = split_lines(&text);
 
     log::debug!("parse_traditional_xref: Read {} lines", lines.len());
 
@@ -707,20 +710,13 @@ fn parse_traditional_xref<R: Read + Seek>(reader: &mut R, offset: u64) -> Result
         }
     }
 
-    // Parse the trailer dictionary from the remaining lines.
-    // After the "trailer" keyword, the lines contain the trailer dict (e.g., "<< /Size 100 /Root 1 0 R /Prev 12345 >>").
-    // We concatenate remaining lines and parse the dictionary so that /Prev and other
-    // trailer entries are available via xref.trailer().
-    let remaining_text: String = lines[line_idx..].join("\n");
-    if !remaining_text.trim().is_empty() {
-        // The trailer dict should start with "<<" after optional whitespace
-        let trimmed = remaining_text.trim();
-        if trimmed.starts_with("<<")
-            || trimmed.starts_with("<< ")
-            || trimmed.starts_with("<<\n")
-            || trimmed.starts_with("<<\r")
-        {
-            if let Ok((_, trailer_obj)) = parse_object(trimmed.as_bytes()) {
+    // Parse the trailer dictionary directly from raw bytes so binary strings
+    // and nested dictionaries (e.g., /Extensions << ... >>) stay intact.
+    if let Some(pos) = trailer_pos {
+        let mut trailer_input = &raw[pos + b"trailer".len()..];
+        trailer_input = skip_pdf_ws_and_comments(trailer_input);
+        if trailer_input.starts_with(b"<<") {
+            if let Ok((_, trailer_obj)) = parse_object(trailer_input) {
                 if let Some(dict) = trailer_obj.as_dict() {
                     xref.set_trailer(dict.clone());
                 }
@@ -1100,9 +1096,56 @@ fn split_lines(text: &str) -> Vec<String> {
 /// linearized PDFs where the first xref is near byte 0. Instead, we read in
 /// chunks and search for the "trailer" keyword in raw bytes, which correctly
 /// handles all line ending styles (CR, LF, CRLF).
-fn read_until_trailer<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<String>> {
-    // Read in chunks until we find "trailer" keyword followed by a dict,
-    // followed by "startxref" or ">>" closing the dict.
+fn is_pdf_ws(b: u8) -> bool {
+    matches!(b, 0x00 | b'\t' | b'\n' | 0x0C | b'\r' | b' ')
+}
+
+fn skip_pdf_ws_and_comments(mut input: &[u8]) -> &[u8] {
+    loop {
+        while let Some(&b) = input.first() {
+            if is_pdf_ws(b) {
+                input = &input[1..];
+            } else {
+                break;
+            }
+        }
+        if input.first() == Some(&b'%') {
+            if let Some(nl) = input.iter().position(|&b| b == b'\n' || b == b'\r') {
+                input = &input[nl + 1..];
+                continue;
+            }
+            return &[];
+        }
+        return input;
+    }
+}
+
+fn find_trailer_keyword(data: &[u8]) -> Option<usize> {
+    const KW: &[u8] = b"trailer";
+    let mut i = 0;
+    while i + KW.len() <= data.len() {
+        // Skip xref comment lines so the word "trailer" inside a comment is ignored.
+        if data[i] == b'%' {
+            if let Some(nl) = data[i..].iter().position(|&b| b == b'\n' || b == b'\r') {
+                i += nl + 1;
+                continue;
+            }
+            return None;
+        }
+        if data[i..].starts_with(KW) {
+            let before_ok = i == 0 || is_pdf_ws(data[i - 1]);
+            let after = data.get(i + KW.len()).copied();
+            let after_ok = after.is_none_or(|b| is_pdf_ws(b) || b == b'<' || b == b'%');
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn read_until_trailer_bytes<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<u8>> {
     // Most xref tables are <1MB. We cap at 32MB to prevent runaway reads.
     const CHUNK_SIZE: usize = 256 * 1024;
     const MAX_TOTAL: usize = 32 * 1024 * 1024;
@@ -1118,44 +1161,36 @@ fn read_until_trailer<R: Read + Seek>(reader: &mut R) -> std::io::Result<Vec<Str
         data.truncate(prev_len + n);
         total_read += n;
 
-        if n == 0 {
-            break; // EOF
-        }
-
-        // Search for the end of the trailer section: look for ">>" after "trailer"
-        // then "startxref" or "%%EOF"
-        if let Some(trailer_pos) = find_bytes(&data, b"trailer") {
-            // Find the closing ">>" of the trailer dict after "trailer"
-            let after_trailer = &data[trailer_pos + 7..];
-            if let Some(dict_end) = find_bytes(after_trailer, b">>") {
-                // Check if we also have "startxref" after ">>"
-                let after_dict = &after_trailer[dict_end + 2..];
-                if find_bytes(after_dict, b"startxref").is_some() || after_dict.len() > 20 {
-                    found_end = true;
-                    // Truncate to just past the trailer dict + a bit more
-                    let end_pos = trailer_pos + 7 + dict_end + 2 + 50.min(after_dict.len());
-                    data.truncate(end_pos);
-                    break;
+        if let Some(trailer_pos) = find_trailer_keyword(&data) {
+            let after_trailer = skip_pdf_ws_and_comments(&data[trailer_pos + b"trailer".len()..]);
+            if after_trailer.starts_with(b"<<") {
+                if let Ok((rest, Object::Dictionary(_))) = parse_object(after_trailer) {
+                    if n == 0 || find_bytes(rest, b"startxref").is_some() || rest.len() > 20 {
+                        found_end = true;
+                        let consumed = data.len() - rest.len();
+                        let end_pos = consumed + 50.min(rest.len());
+                        data.truncate(end_pos);
+                        break;
+                    }
                 }
+            } else if n == 0 {
+                break;
             }
         }
 
-        if total_read >= MAX_TOTAL {
+        if n == 0 || total_read >= MAX_TOTAL {
             break;
         }
     }
 
     if !found_end {
-        // Fallback: if we didn't find trailer end in 32MB, use what we have
         log::warn!(
             "Could not find trailer end marker within {}MB of xref",
             total_read / (1024 * 1024)
         );
     }
 
-    // Split into lines handling CR, LF, and CRLF
-    let text = String::from_utf8_lossy(&data);
-    Ok(split_lines(&text))
+    Ok(data)
 }
 
 /// Find the position of a byte pattern in a byte slice.
@@ -1819,5 +1854,35 @@ mod tests {
     fn test_xref_entry_type_debug() {
         let debug = format!("{:?}", XRefEntryType::Compressed);
         assert!(debug.contains("Compressed"));
+    }
+
+    #[test]
+    fn test_parse_xref_nested_trailer_and_indirect_stream_length() {
+        let mut pdf = b"%PDF-1.4\n".to_vec();
+        let o1 = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let o2 = pdf.len();
+        pdf.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [] /Count 0 >>\nendobj\n");
+        let o3 = pdf.len();
+        pdf.extend_from_slice(b"3 0 obj\n<< /Length 4 0 R >>\nstream\nabc\r\nendstream\nendobj\n");
+        let o4 = pdf.len();
+        pdf.extend_from_slice(b"4 0 obj\n4\nendobj\n");
+        let xref_off = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "xref\n0 5\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Links << /Shared [2 0 R] >> /Vendor /#E4#B8#AD >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        let mut cursor = std::io::Cursor::new(&pdf);
+        let table = parse_xref(&mut cursor, xref_off as u64).unwrap();
+        let trailer = table.trailer().unwrap();
+        assert_eq!(trailer.get("Vendor").and_then(Object::as_name), Some("中"));
+        assert!(trailer.contains_key("Links"));
+        let doc = crate::document::PdfDocument::from_bytes(pdf).unwrap();
+        let Object::Stream { data, .. } = doc.load_object(crate::object::ObjectRef::new(3, 0)).unwrap() else {
+            panic!("expected stream");
+        };
+        assert_eq!(data.as_ref(), b"abc\r");
     }
 }

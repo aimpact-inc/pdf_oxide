@@ -105,7 +105,7 @@ name = "pdf_oxide"
 # rlib: native Rust consumers
 # staticlib: Go CGo (#334) and Node.js (#335) — produces libpdf_oxide.a for
 # self-contained binaries with no runtime LD_LIBRARY_PATH/PATH lookups
-crate-type = ["cdylib", "rlib", "staticlib"]
+crate-type = ["rlib"]
 
 [lints]
 workspace = true
@@ -133,8 +133,8 @@ workspace = true
 # Core dependencies
 thiserror = "2.0"
 log = "0.4"
-libc = "0.2"        # malloc/free for FFI byte buffers (free_bytes needs length-free dealloc)
-env_logger = "0.11"
+libc = { version = "0.2", optional = true } # malloc/free for FFI byte buffers (free_bytes needs length-free dealloc)
+env_logger = { version = "0.11", optional = true }
 chrono = "0.4"      # Timestamp generation for benchmark results
 
 # Parsing
@@ -158,14 +158,14 @@ ttf-parser = "0.25" # TrueType/OpenType parsing: embedded-font cmap, glyph outli
 # Unmaintained (RUSTSEC-2026-0192); fontations (skrifa) migration is upstream-gated — rationale in osv-scanner.toml.
 subsetter = "0.2" # Binary TrueType/OpenType subsetting (Typst's; MIT/Apache). Used by writer-side
 # EmbeddedFont to shrink embedded fonts to only the glyphs actually used.
-taffy = { version = "0.14", default-features = false, features = [
+taffy = { version = "0.14", optional = true, default-features = false, features = [
     "std",
     "taffy_tree",
     "block_layout",
     "flexbox",
     "grid",
 ] }
-unicode-linebreak = "0.1" # UAX #14 line-break opportunities for the inline formatter (LAYOUT-3)
+unicode-linebreak = { version = "0.1", optional = true } # UAX #14 line-break opportunities for the inline formatter (LAYOUT-3)
 # Block/flex/grid layout (Dioxus; MIT, no MPL). Used by Phase LAYOUT to position
 # box tree nodes; inline formatting is ours (Phase LAYOUT inline_formatting module).
 phf = { version = "0.14", features = ["macros"] } # Perfect hash maps for Adobe Glyph List
@@ -300,8 +300,8 @@ uuid = { version = "1.26", features = ["v4", "js"] }
 qrcode = { version = "0.14", optional = true }
 barcoders = { version = "2.0", optional = true, features = ["image"] }
 
-# Office document creation and export via office_oxide (always required)
-office_oxide = { version = "0.1.9", default-features = false }
+# Office document creation and export via office_oxide (optional)
+office_oxide = { version = "0.1.9", optional = true, default-features = false }
 ureq = { version = "3", default-features = false, features = ["rustls"], optional = true }
 
 # `getrandom`'s `wasm_js` backend is only meaningful when targeting
@@ -334,7 +334,19 @@ jpeg-encoder = "0.7.1"
 criterion = "0.8"
 
 [features]
-default = ["icc", "legacy-crypto"]
+default = ["icc", "legacy-crypto", "office", "html", "cli-logging"]
+
+# Optional C FFI exports (libc).
+ffi = ["dep:libc", "html"]
+
+# Optional env_logger dependency for CLI diagnostic binaries.
+cli-logging = ["dep:env_logger"]
+
+# Optional Office document import/export via office_oxide.
+office = ["dep:office_oxide"]
+
+# Optional HTML + CSS → PDF layout pipeline (taffy + unicode-linebreak).
+html = ["dep:taffy", "dep:unicode-linebreak"]
 
 # Enable logging for the extraction pipeline
 logging = []
@@ -412,6 +424,9 @@ python = [
     "signatures",
     "tsa-client",
     "barcodes",
+    "office",
+    "html",
+    "cli-logging",
 ]
 
 # The following features are planned for v1.0 and are not yet production-ready.

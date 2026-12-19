@@ -2845,6 +2845,12 @@ impl<'doc> TextExtractor<'doc> {
     /// Conservative on purpose: when placed text lives in a nested XObject the
     /// page-stream scan undercounts it and gate 1 falls back to suppression (the
     /// prior behaviour).
+    /// Public wrapper for [`Self::placed_pdf_text_dominates`] so callers that
+    /// already parsed operators can compute the flag before executing them.
+    pub fn placed_pdf_dominates(content_stream: &[u8]) -> bool {
+        Self::placed_pdf_text_dominates(content_stream)
+    }
+
     fn placed_pdf_text_dominates(content_stream: &[u8]) -> bool {
         // Gate: only pages that actually carry the InDesign tag pay for a parse.
         if !content_stream
@@ -3458,6 +3464,29 @@ impl<'doc> TextExtractor<'doc> {
 
         extract_log_debug!("Parsing content stream for text extraction");
         self.run_content_stream(content_stream)?;
+        self.finalize_spans()
+    }
+
+    /// Execute already-parsed page operators in span extraction mode and run
+    /// the same finalization pipeline (flush, RTL draw direction, baseline snap,
+    /// reading-order sort, dedup, merge, font resolution, and provenance) as
+    /// [`Self::extract_text_spans`].
+    pub fn extract_text_spans_from_operators(
+        &mut self,
+        operators: &[Operator],
+        placed_pdf_keep: bool,
+    ) -> Result<Vec<TextSpan>> {
+        self.extract_spans = true;
+        self.spans.clear();
+        self.span_sequence_counter = 0;
+        self.placed_pdf_keep = placed_pdf_keep;
+        for op in operators {
+            self.execute_operator(op.clone())?;
+        }
+        self.finalize_spans()
+    }
+
+    fn finalize_spans(&mut self) -> Result<Vec<TextSpan>> {
 
         // Flush any remaining Tj buffer at end of content stream
         self.flush_tj_span_buffer()?;
@@ -3632,6 +3661,25 @@ impl<'doc> TextExtractor<'doc> {
     /// must keep using [`Self::extract`].
     pub fn extract_owned(&mut self, content_stream: &[u8]) -> Result<Vec<TextChar>> {
         self.extract_into_self(content_stream)?;
+        Ok(std::mem::take(&mut self.chars))
+    }
+
+    /// Execute already-parsed page operators in character extraction mode and
+    /// return the sorted, deduplicated characters without re-parsing bytes.
+    pub fn extract_chars_from_operators(
+        &mut self,
+        operators: &[Operator],
+        placed_pdf_keep: bool,
+    ) -> Result<Vec<TextChar>> {
+        self.extract_spans = false;
+        self.chars.clear();
+        self.spans.clear();
+        self.placed_pdf_keep = placed_pdf_keep;
+        for op in operators {
+            self.execute_operator(op.clone())?;
+        }
+        self.sort_by_reading_order();
+        self.deduplicate_overlapping_chars();
         Ok(std::mem::take(&mut self.chars))
     }
 

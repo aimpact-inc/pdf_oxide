@@ -862,9 +862,7 @@ fn forward_scan_ctm(data: &[u8], text_positions: &[usize]) -> Option<Vec<Prescan
             {
                 i += 1;
             }
-            last_name = std::str::from_utf8(&data[name_start..i])
-                .ok()
-                .map(|s| s.to_string());
+            last_name = Some(crate::lexer::decode_name_bytes(&data[name_start..i]));
             num_count = 0;
             continue;
         }
@@ -3264,7 +3262,7 @@ fn parse_name_fast(data: &[u8], start: usize) -> (String, usize) {
     while i < data.len() && !is_whitespace_or_delimiter(data[i]) {
         i += 1;
     }
-    let name = String::from_utf8_lossy(&data[name_start..i]).to_string();
+    let name = crate::lexer::decode_name_bytes(&data[name_start..i]);
     (name, i)
 }
 

@@ -2399,7 +2399,8 @@ impl DocumentEditor {
                         let source_page_count = source_indices.len();
 
                         let mut page_index = 0;
-                        for kid in kids {
+                        // Merged pages do not exist in `self.source`; they are emitted below.
+                        for kid in kids.iter().take(source_page_count) {
                             if let Some(page_ref) = kid.as_reference() {
                                 let page_obj = self.load_source_object(page_ref)?;
 

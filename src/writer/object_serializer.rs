@@ -254,30 +254,47 @@ impl ObjectSerializer {
     ///
     /// Names start with `/` and escape special characters with `#xx`.
     fn write_name<W: Write>(&self, w: &mut W, name: &str) -> std::io::Result<()> {
-        write!(w, "/")?;
-        for byte in name.bytes() {
-            match byte {
-                // Regular characters (no escaping needed)
+        // ISO 32000-1 §7.3.5: regular bytes exclude whitespace, delimiters
+        // `()<>[]{}/%`, `#`, and bytes outside 0x21..=0x7E.
+        let is_regular_ascii = |byte: u8| {
+            matches!(
+                byte,
                 b'!'
-                | b'"'
-                | b'$'..=b'&'
-                | b'\''..=b'.'
-                | b'0'..=b'9'
-                | b';'
-                | b'<'
-                | b'>'
-                | b'?'
-                | b'@'
-                | b'A'..=b'Z'
-                | b'^'..=b'z'
-                | b'|'
-                | b'~' => {
+                    | b'"'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'*'..=b'.'
+                    | b'0'..=b';'
+                    | b'='
+                    | b'?'..=b'Z'
+                    | b'\\'
+                    | b'^'..=b'z'
+                    | b'|'
+                    | b'~'
+            )
+        };
+        write!(w, "/")?;
+        if let Some(raw_encoded) = name.strip_suffix('\u{FDD0}') {
+            for ch in raw_encoded.chars() {
+                let byte = if ('\u{E080}'..='\u{E0FF}').contains(&ch) {
+                    (ch as u32 - 0xE000) as u8
+                } else {
+                    ch as u8
+                };
+                if byte >= 0x80 || is_regular_ascii(byte) {
                     w.write_all(&[byte])?;
-                },
-                // Characters that need escaping
-                _ => {
+                } else {
                     write!(w, "#{:02X}", byte)?;
-                },
+                }
+            }
+        } else {
+            for byte in name.bytes() {
+                if is_regular_ascii(byte) {
+                    w.write_all(&[byte])?;
+                } else {
+                    write!(w, "#{:02X}", byte)?;
+                }
             }
         }
         Ok(())
@@ -654,5 +671,36 @@ mod tests {
         let rect = ObjectSerializer::rect(0.0, 0.0, 612.0, 792.0);
         let s = ObjectSerializer::compact();
         assert_eq!(s.serialize_to_string(&rect), "[0 0 612 792]");
+    }
+
+    #[test]
+    fn test_name_roundtrip_utf8_raw_and_delimiters() {
+        let s = ObjectSerializer::compact();
+        assert_eq!(
+            s.serialize(&Object::Name(crate::lexer::decode_name_bytes(b"#E6#9C#88"))),
+            b"/#E6#9C#88"
+        );
+        assert_eq!(
+            s.serialize(&Object::Name(crate::lexer::decode_name_bytes(
+                b"A\xe6\x9c\x88#20#23#2F"
+            ))),
+            b"/A#E6#9C#88#20#23#2F"
+        );
+        assert_eq!(
+            s.serialize(&Object::Name(crate::lexer::decode_name_bytes(b"ABCDEE+#BF#AC#CC#E5"))),
+            b"/ABCDEE+\xbf\xac\xcc\xe5"
+        );
+        assert_eq!(
+            s.serialize(&Object::Name(crate::lexer::decode_name_bytes(b"#FF"))),
+            b"/\xff"
+        );
+        assert_eq!(
+            s.serialize(&Object::Name("Foo)Bar".to_string())),
+            b"/Foo#29Bar"
+        );
+        assert_eq!(
+            s.serialize(&Object::Name("A<B>C%D(E)".to_string())),
+            b"/A#3CB#3EC#25D#28E#29"
+        );
     }
 }

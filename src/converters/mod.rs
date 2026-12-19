@@ -34,6 +34,7 @@
 //! # }
 //! ```
 
+#[cfg(feature = "office")]
 pub mod docx_layout;
 pub mod form_xobject_finder;
 pub mod formula_renderer;
@@ -41,12 +42,16 @@ pub mod html;
 pub(crate) mod layout_lines;
 pub mod markdown;
 pub mod music_region_finder;
+#[cfg(feature = "office")]
 pub mod office;
+#[cfg(feature = "office")]
 pub mod pdf_to_ir;
+#[cfg(feature = "office")]
 pub mod pptx_layout;
 pub mod table_formatter;
 pub mod text_post_processor;
 pub mod whitespace;
+#[cfg(feature = "office")]
 pub mod xlsx_layout;
 
 // Re-export main types
@@ -55,7 +60,9 @@ pub use formula_renderer::{FormulaRenderer, RenderedFormula};
 pub use html::HtmlConverter;
 #[allow(deprecated)]
 pub use markdown::MarkdownConverter;
+#[cfg(feature = "office")]
 pub use office::{Margins, OfficeConfig, OfficeConverter};
+#[cfg(feature = "office")]
 pub use pdf_to_ir::PdfToIrOptions;
 pub use table_formatter::MarkdownTableFormatter;
 pub use text_post_processor::TextPostProcessor;

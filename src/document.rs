@@ -3687,6 +3687,27 @@ impl PdfDocument {
             },
         };
 
+        // `parse_object` cannot resolve indirect `/Length` references on its own,
+        // so its `endstream` fallback can strip a payload's trailing `\r` before
+        // `\nendstream`. Resolve indirect `/Length` once and re-slice losslessly.
+        if let Object::Stream { dict, data: stream_data } = &mut obj {
+            if let Some(Object::Reference(len_ref)) = dict.get("Length").cloned() {
+                if len_ref != obj_ref {
+                    if let Ok(len_obj) = self.load_object(len_ref) {
+                        if let Some(length) =
+                            len_obj.as_integer().and_then(|v| usize::try_from(v).ok())
+                        {
+                            if let Some(exact) =
+                                crate::parser::slice_stream_bytes_with_length(&data, length)
+                            {
+                                *stream_data = bytes::Bytes::from(exact);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Decrypt string values inside this uncompressed object before
         // caching. Skip the /Encrypt dict (its entries are key material)
         // and the non-authenticated case (no key derived yet). Strings
@@ -5774,6 +5795,7 @@ impl PdfDocument {
         // Diagnostics raised by the producers that hold no document land
         // in a thread-local sink; scope them to this call so a document
         // read earlier on this thread cannot claim them.
+        self.require_authenticated()?;
         let _sink = self.sink_scope();
         let base_spans = self.extract_spans(page_index)?;
         // Vertical CJK (tategaki, ISO 32000-1 §9.7.4.3 vertical writing mode):
@@ -12634,6 +12656,8 @@ impl PdfDocument {
     /// # }
     /// ```
     pub fn extract_spans(&self, page_index: usize) -> Result<Vec<crate::layout::TextSpan>> {
+        // Fail closed before consulting or populating `page_spans_cache`.
+        self.require_authenticated()?;
         // Serve repeat per-page extractions from cache (the converters reach
         // here twice per page; see `page_spans_cache`).
         if let Some(cached) = self.page_spans_cache.lock_or_recover().get(&page_index) {
@@ -18195,6 +18219,7 @@ impl PdfDocument {
         &self,
         page_index: usize,
     ) -> Result<std::sync::Arc<Vec<crate::layout::TextChar>>> {
+        self.require_authenticated()?;
         if let Some(cached) = self.page_chars_cache.lock_or_recover().get(&page_index) {
             return Ok(std::sync::Arc::clone(cached));
         }
@@ -18222,6 +18247,7 @@ impl PdfDocument {
         excluded_layers: HashSet<String>,
         excluded_inks: HashSet<String>,
     ) -> Result<Vec<crate::layout::TextChar>> {
+        self.require_authenticated()?;
         self.extract_chars_impl(page_index, excluded_layers, excluded_inks)
     }
 
@@ -19150,6 +19176,78 @@ impl PdfDocument {
     /// only ever reads the bytes, and a single `extract_words` page touches
     /// this twice (once for spans, once for chars), so handing back the `Arc`
     /// avoids copying the decompressed stream on every call.
+    /// Decode `/Contents` directly from an already-resolved page dictionary,
+    /// bypassing `PdfDocument`'s own page-index lookup. Returns `Ok(None)` when
+    /// the page has no `/Contents` entry (or it is `null`).
+    pub fn decode_page_content_from_dict(
+        &self,
+        page_dict: &HashMap<String, Object>,
+    ) -> Result<Option<Vec<u8>>> {
+        self.ensure_encryption_initialized()?;
+        self.decode_page_content_dict(page_dict, None, true)
+    }
+
+    fn decode_page_content_dict(
+        &self,
+        page_dict: &HashMap<String, Object>,
+        page_label: Option<usize>,
+        strict: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        // Contents is optional per ISO 32000-1:2008 Table 30
+        let contents_ref = match page_dict.get("Contents") {
+            Some(Object::Null) | None => return Ok(None),
+            Some(c) => c,
+        };
+
+        let decode_item = |content_item: &Object| -> Result<Vec<u8>> {
+            if let Some(ref_val) = content_item.as_reference() {
+                let content_obj = self.load_object(ref_val)?;
+                self.decode_stream_with_encryption(&content_obj, ref_val)
+            } else {
+                content_item.decode_stream_data()
+            }
+        };
+
+        let decode_array = |contents_array: &[Object]| -> Result<Vec<u8>> {
+            let mut combined = Vec::new();
+            for content_item in contents_array.iter() {
+                if matches!(content_item, Object::Null) {
+                    continue;
+                }
+                match decode_item(content_item) {
+                    Ok(decoded) => {
+                        combined.extend_from_slice(&decoded);
+                        combined.push(b'\n');
+                    },
+                    Err(e) if strict => return Err(e),
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to decode content stream element on page {:?}: {}, skipping",
+                            page_label,
+                            e
+                        );
+                    },
+                }
+            }
+            Ok(combined)
+        };
+
+        let content_data = if let Some(contents_ref_val) = contents_ref.as_reference() {
+            let contents = self.load_object(contents_ref_val)?;
+            if let Some(contents_array) = contents.as_array() {
+                decode_array(contents_array)?
+            } else {
+                self.decode_stream_with_encryption(&contents, contents_ref_val)?
+            }
+        } else if let Some(contents_array) = contents_ref.as_array() {
+            decode_array(contents_array)?
+        } else {
+            contents_ref.decode_stream_data()?
+        };
+
+        Ok(Some(content_data))
+    }
+
     fn cached_page_content(&self, page_index: usize) -> Result<std::sync::Arc<Vec<u8>>> {
         {
             let mut cache = self.page_content_cache.lock_or_recover();
@@ -19168,92 +19266,13 @@ impl PdfDocument {
             reason: "Page is not a dictionary".to_string(),
         })?;
 
-        // Get content stream(s) — Contents is optional per ISO 32000-1:2008 Table 30
-        let contents_ref = match page_dict.get("Contents") {
-            Some(Object::Null) | None => {
+        let content_data = match self.decode_page_content_dict(page_dict, Some(page_index), false)?
+        {
+            Some(data) => data,
+            None => {
                 log::debug!("Page {} has no /Contents (blank page)", page_index);
                 return Ok(std::sync::Arc::new(Vec::new()));
             },
-            Some(c) => c,
-        };
-
-        // Contents can be either a single stream, an array of streams, or a direct stream object
-        let content_data = if let Some(contents_ref_val) = contents_ref.as_reference() {
-            // Contents is a reference - it could point to either a Stream or an Array
-            let contents = self.load_object(contents_ref_val)?;
-
-            // Check if the loaded object is an Array (indirect array)
-            if let Some(contents_array) = contents.as_array() {
-                // The reference pointed to an array of streams
-                let mut combined = Vec::new();
-
-                for content_item in contents_array.iter() {
-                    if matches!(content_item, Object::Null) {
-                        continue;
-                    }
-                    match (|| -> Result<Vec<u8>> {
-                        if let Some(ref_val) = content_item.as_reference() {
-                            let content_obj = self.load_object(ref_val)?;
-                            self.decode_stream_with_encryption(&content_obj, ref_val)
-                        } else {
-                            content_item.decode_stream_data()
-                        }
-                    })() {
-                        Ok(decoded) => {
-                            combined.extend_from_slice(&decoded);
-                            combined.push(b'\n');
-                        },
-                        Err(e) => {
-                            log::warn!(
-                                "Failed to decode content stream element on page {}: {}, skipping",
-                                page_index,
-                                e
-                            );
-                        },
-                    }
-                }
-
-                combined
-            } else {
-                // The reference pointed to a single stream
-                // Decode with encryption support, using the object reference
-                self.decode_stream_with_encryption(&contents, contents_ref_val)?
-            }
-        } else if let Some(contents_array) = contents_ref.as_array() {
-            // Array of streams - can be references or direct objects
-            let mut combined = Vec::new();
-
-            for content_item in contents_array.iter() {
-                if matches!(content_item, Object::Null) {
-                    continue;
-                }
-                match (|| -> Result<Vec<u8>> {
-                    if let Some(ref_val) = content_item.as_reference() {
-                        let content_obj = self.load_object(ref_val)?;
-                        self.decode_stream_with_encryption(&content_obj, ref_val)
-                    } else {
-                        content_item.decode_stream_data()
-                    }
-                })() {
-                    Ok(decoded) => {
-                        combined.extend_from_slice(&decoded);
-                        combined.push(b'\n');
-                    },
-                    Err(e) => {
-                        log::warn!(
-                            "Failed to decode content stream element on page {}: {}, skipping",
-                            page_index,
-                            e
-                        );
-                    },
-                }
-            }
-
-            combined
-        } else {
-            // Direct stream object (rare but possible)
-            // For direct objects, use regular decoding (no encryption key)
-            contents_ref.decode_stream_data()?
         };
 
         log::debug!(
@@ -23180,6 +23199,7 @@ impl PdfDocument {
     /// # Ok(())
     /// # }
     /// ```
+    #[cfg(feature = "office")]
     pub fn to_docx(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         let bytes = self.to_docx_bytes()?;
         std::fs::write(path, bytes)?;
@@ -23198,6 +23218,7 @@ impl PdfDocument {
     /// dimensions instead of overflowing onto Letter-sized pages at
     /// the OfficeConfig default. Source-PDF fonts are embedded under
     /// `word/fonts/` for typeface preservation across the round-trip.
+    #[cfg(feature = "office")]
     pub fn to_docx_bytes(&self) -> Result<Vec<u8>> {
         // Layout-preserving emission gives near-pixel-identical text
         // for small docs but produces one positioned frame per source
@@ -23223,6 +23244,7 @@ impl PdfDocument {
     ///
     /// Use this when downstream callers will edit the DOCX in Word /
     /// LibreOffice; use the default for pixel-faithful round trips.
+    #[cfg(feature = "office")]
     pub fn to_docx_bytes_flow(&self) -> Result<Vec<u8>> {
         let ir = self.pdf_to_office_ir(office_oxide::format::DocumentFormat::Docx)?;
         let mut writer = office_oxide::create::ir_to_docx(&ir);
@@ -23242,6 +23264,7 @@ impl PdfDocument {
     /// method but they take different `&mut self` types, so this
     /// helper centralises the iteration without trying to abstract
     /// over the writer types.
+    #[cfg(feature = "office")]
     fn embed_pdf_fonts_into<F: FnMut(String, Vec<u8>)>(&self, mut sink: F) {
         // CFF font subsets in source PDFs typically ship without a
         // Unicode cmap (CID-only encoding) and without an `hmtx`
@@ -23293,6 +23316,7 @@ impl PdfDocument {
     /// office format. Shared by `to_docx_bytes`, `to_pptx_bytes`,
     /// `to_xlsx_bytes`. Thin wrapper around `pdf_to_ir::pdf_to_ir`
     /// that applies default options.
+    #[cfg(feature = "office")]
     fn pdf_to_office_ir(
         &self,
         format: office_oxide::format::DocumentFormat,
@@ -23314,11 +23338,13 @@ impl PdfDocument {
     /// - The output isn't ideal for *editing* (every word is its own
     ///   floating frame); use the markdown path when ergonomics matter
     ///   more than visual fidelity.
+    #[cfg(feature = "office")]
     pub fn to_docx_bytes_layout(&self) -> Result<Vec<u8>> {
         crate::converters::docx_layout::to_docx_bytes_layout(self)
     }
 
     /// Convert the entire document to a PPTX file on disk.
+    #[cfg(feature = "office")]
     pub fn to_pptx(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         let bytes = self.to_pptx_bytes()?;
         std::fs::write(path, bytes)?;
@@ -23334,6 +23360,7 @@ impl PdfDocument {
     /// overflowing dense pages onto multiple Letter-sized slides.
     /// Source-PDF fonts are embedded under `ppt/fonts/` so the
     /// round-trip reuses the original typeface.
+    #[cfg(feature = "office")]
     pub fn to_pptx_bytes(&self) -> Result<Vec<u8>> {
         // Page-count gated like `to_docx_bytes`. PowerPoint's "fix the
         // content" dialog fires above ~250 slides; pixel-faithful
@@ -23354,6 +23381,7 @@ impl PdfDocument {
     /// Trade-off vs. the default `to_pptx_bytes` layout-preserving path:
     /// - Better for editing (real paragraph structure, fewer shapes).
     /// - Worse for visual fidelity (text reflows; positions drift).
+    #[cfg(feature = "office")]
     pub fn to_pptx_bytes_flow(&self) -> Result<Vec<u8>> {
         let ir = self.pdf_to_office_ir(office_oxide::format::DocumentFormat::Pptx)?;
         let mut writer = office_oxide::create::ir_to_pptx(&ir);
@@ -23368,6 +23396,7 @@ impl PdfDocument {
     }
 
     /// Convert the entire document to an XLSX file on disk.
+    #[cfg(feature = "office")]
     pub fn to_xlsx(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
         let bytes = self.to_xlsx_bytes()?;
         std::fs::write(path, bytes)?;
@@ -23382,6 +23411,7 @@ impl PdfDocument {
     /// pt body size instead of falling back to the writer's 12 pt default
     /// (which inflated round-trip page counts by 2–3×). Source-PDF fonts
     /// are embedded under `xl/fonts/` mirroring the DOCX/PPTX paths.
+    #[cfg(feature = "office")]
     pub fn to_xlsx_bytes(&self) -> Result<Vec<u8>> {
         // Page-count gated like `to_docx_bytes`. Excel chokes on tens
         // of thousands of `<xdr:sp>` shapes (one per span × hundreds of
@@ -23404,6 +23434,7 @@ impl PdfDocument {
     /// the cell grid. Use this when downstream callers will treat the
     /// XLSX as a real spreadsheet (filters, formulas, sorts); use the
     /// default `to_xlsx_bytes` for pixel-faithful round trips.
+    #[cfg(feature = "office")]
     pub fn to_xlsx_bytes_flow(&self) -> Result<Vec<u8>> {
         let ir = self.pdf_to_office_ir(office_oxide::format::DocumentFormat::Xlsx)?;
         let mut writer = office_oxide::create::ir_to_xlsx(&ir);
@@ -30921,6 +30952,7 @@ mod tests {
     ///
     /// This exercises the post-processing pass in extract_words_inner that merges
     /// spans whose bboxes abut (gap ≤ 0.15 × font_size) on the same line.
+    #[cfg(feature = "ffi")]
     #[test]
     fn test_extract_words_adjacent_spans_merged() {
         // Build a minimal one-page PDF whose content stream places "Q" then "（"

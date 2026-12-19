@@ -444,6 +444,31 @@ pub struct FluentPageBuilder<'a> {
     pending_tab_order: Option<TabOrder>,
 }
 
+/// Distribute `lines` (heights in px) into `columns` columns of equal
+/// total height. Greedy fill: drop each line into the next column when
+/// the current one is full. Returns one Vec of line indices per column.
+pub fn distribute_lines_into_columns(
+    line_heights: &[f32],
+    columns: u32,
+    column_height_px: f32,
+) -> Vec<Vec<usize>> {
+    let mut out: Vec<Vec<usize>> = (0..columns).map(|_| Vec::new()).collect();
+    if columns == 0 {
+        return out;
+    }
+    let mut col_idx = 0usize;
+    let mut col_used = 0.0_f32;
+    for (i, &h) in line_heights.iter().enumerate() {
+        if col_used + h > column_height_px && col_idx + 1 < columns as usize {
+            col_idx += 1;
+            col_used = 0.0;
+        }
+        out[col_idx].push(i);
+        col_used += h;
+    }
+    out
+}
+
 impl<'a> FluentPageBuilder<'a> {
     /// Set the text configuration for subsequent text operations.
     pub fn text_config(mut self, config: TextConfig) -> Self {
@@ -1071,7 +1096,6 @@ impl<'a> FluentPageBuilder<'a> {
     ///     .done()
     /// ```
     pub fn columns(mut self, column_count: u32, gap_pt: f32, text: &str) -> Self {
-        use crate::html_css::layout::multicol::distribute_lines_into_columns;
 
         let n = column_count.max(1);
         let gap = gap_pt.max(0.0);

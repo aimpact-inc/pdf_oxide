@@ -323,6 +323,54 @@ fn parse_hex_string(input: &[u8]) -> IResult<&[u8], Token<'_>> {
 ///
 /// The decoded name string
 ///
+/// Decode PDF `#XX` name escapes directly from raw bytes.
+///
+/// Valid UTF-8 sequences decode to real UTF-8 (preserving font names such as
+/// `ABCDEE+宋体` and `#XX`-escaped UTF-8). Non-UTF-8 byte sequences are mapped
+/// into ASCII + `U+E080..=U+E0FF` with a trailing `U+FDD0` sentinel so every
+/// byte sequence round-trips losslessly through `ObjectSerializer::write_name`
+/// and identical raw/escaped forms share one `Object::Name` key.
+pub fn decode_name_bytes(raw: &[u8]) -> String {
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'#' && i + 2 < raw.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(raw[i + 1]), hex_val(raw[i + 2])) {
+                bytes.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    if let Ok(utf8) = std::str::from_utf8(&bytes) {
+        if !utf8.ends_with('\u{FDD0}') {
+            return utf8.to_owned();
+        }
+    }
+    let mut result = String::with_capacity(bytes.len() + 3);
+    for b in bytes {
+        if b < 0x80 {
+            result.push(b as char);
+        } else {
+            result.push(char::from_u32(0xE000 + u32::from(b)).unwrap());
+        }
+    }
+    result.push('\u{FDD0}');
+    result
+}
+
+/// Decode PDF `#XX` escape sequences in a name string.
+///
 /// # Examples
 ///
 /// ```
@@ -391,15 +439,9 @@ fn parse_name(input: &[u8]) -> IResult<&[u8], Token<'_>> {
                 )
             }),
             |bytes| {
-                // Convert to str - names should be ASCII or encoded with #XX
-                let name_str = std::str::from_utf8(bytes).unwrap_or("");
-
-                // SPEC COMPLIANCE: PDF Spec ISO 32000-1:2008, Section 7.3.5
-                // requires decoding #XX escape sequences in names.
-                //
-                // Empty names (e.g., "/ ") are technically invalid per spec but
-                // we allow them in lenient mode for compatibility with malformed PDFs.
-                Token::Name(decode_name_escapes(name_str))
+                // Decode directly from raw bytes per ISO 32000-1:2008 §7.3.5 so
+                // non-UTF-8 and #XX-escaped name bytes round-trip losslessly.
+                Token::Name(decode_name_bytes(bytes))
             },
         ),
     )
@@ -947,5 +989,18 @@ mod tests {
         assert!(matches!(token(b"3.14").unwrap().1, Token::Real(_)));
         assert!(matches!(token(b".5").unwrap().1, Token::Real(_)));
         assert!(matches!(token(b"5.").unwrap().1, Token::Real(_)));
+    }
+
+    #[test]
+    fn test_decode_name_bytes_utf8_and_non_utf8() {
+        assert_eq!(decode_name_bytes(b"#E6#9C#88"), "月");
+        assert_eq!(decode_name_bytes(b"A\xe6\x9c\x88#20#23#2F"), "A月 #/");
+        assert_eq!(decode_name_bytes(b"ABCDEE+\xe5\xae\x8b\xe4\xbd\x93"), "ABCDEE+宋体");
+        let raw_gbk = decode_name_bytes(b"ABCDEE+\xbf\xac\xcc\xe5");
+        let esc_gbk = decode_name_bytes(b"ABCDEE+#BF#AC#CC#E5");
+        assert_eq!(raw_gbk, esc_gbk);
+        assert!(raw_gbk.starts_with("ABCDEE+"));
+        assert!(raw_gbk.ends_with('\u{FDD0}'));
+        assert_eq!(decode_name_bytes(b"#FF"), "\u{E0FF}\u{FDD0}");
     }
 }

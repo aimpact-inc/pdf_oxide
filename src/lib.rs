@@ -234,6 +234,7 @@ pub mod writer;
 // parser, selector matcher, cascade, layout glue, paginator, and paint
 // emitter. MIT/Apache-only deps (no MPL); see deny.toml + the v0.3.35
 // pre-flight audit doc for the rationale.
+#[cfg(feature = "html")]
 pub mod html_css;
 
 // FDF/XFDF form data export (v0.3.3)
@@ -298,7 +299,7 @@ pub mod hybrid;
 pub mod ocr;
 
 // C FFI for Go, Node.js, C# bindings (not available on wasm32)
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "ffi"))]
 pub mod ffi;
 
 // Python bindings (optional)
