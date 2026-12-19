@@ -323,6 +323,21 @@ fn parse_hex_string(input: &[u8]) -> IResult<&[u8], Token<'_>> {
 ///
 /// The decoded name string
 ///
+/// Trailing sentinel marking a non-UTF-8 raw PDF `/Name` encoded via
+/// ASCII + `U+E080..=U+E0FF` so `ObjectSerializer::write_name` can recover
+/// the original bytes while callers asking for UTF-8 metadata ignore it.
+const RAW_NAME_SENTINEL: char = '\u{FDD0}';
+
+/// Return `name` when it holds decoded UTF-8, or `""` when it carries the
+/// non-UTF-8 raw-byte encoding emitted by [`decode_name_bytes`].
+pub fn utf8_name_or_empty(name: &str) -> &str {
+    if name.ends_with(RAW_NAME_SENTINEL) {
+        ""
+    } else {
+        name
+    }
+}
+
 /// Decode PDF `#XX` name escapes directly from raw bytes.
 ///
 /// Valid UTF-8 sequences decode to real UTF-8 (preserving font names such as
@@ -353,7 +368,7 @@ pub fn decode_name_bytes(raw: &[u8]) -> String {
         i += 1;
     }
     if let Ok(utf8) = std::str::from_utf8(&bytes) {
-        if !utf8.ends_with('\u{FDD0}') {
+        if !utf8.ends_with(RAW_NAME_SENTINEL) {
             return utf8.to_owned();
         }
     }
@@ -365,7 +380,7 @@ pub fn decode_name_bytes(raw: &[u8]) -> String {
             result.push(char::from_u32(0xE000 + u32::from(b)).unwrap());
         }
     }
-    result.push('\u{FDD0}');
+    result.push(RAW_NAME_SENTINEL);
     result
 }
 
@@ -1002,5 +1017,15 @@ mod tests {
         assert!(raw_gbk.starts_with("ABCDEE+"));
         assert!(raw_gbk.ends_with('\u{FDD0}'));
         assert_eq!(decode_name_bytes(b"#FF"), "\u{E0FF}\u{FDD0}");
+        assert_eq!(
+            utf8_name_or_empty(&decode_name_bytes(b"ABCDEE+\xe5\xae\x8b\xe4\xbd\x93")),
+            "ABCDEE+宋体"
+        );
+        assert_eq!(utf8_name_or_empty(&raw_gbk), "");
+        let s = crate::writer::ObjectSerializer::compact();
+        assert_eq!(
+            s.serialize(&crate::object::Object::Name(raw_gbk)),
+            b"/ABCDEE+\xbf\xac\xcc\xe5"
+        );
     }
 }

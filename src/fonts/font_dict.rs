@@ -597,6 +597,7 @@ impl FontInfo {
         let base_font = font_dict
             .get("BaseFont")
             .and_then(|obj| obj.as_name())
+            .map(crate::lexer::utf8_name_or_empty)
             .unwrap_or("Unknown")
             .to_string();
 
