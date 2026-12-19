@@ -19183,7 +19183,7 @@ impl PdfDocument {
         &self,
         page_dict: &HashMap<String, Object>,
     ) -> Result<Option<Vec<u8>>> {
-        self.ensure_encryption_initialized()?;
+        self.require_authenticated()?;
         self.decode_page_content_dict(page_dict, None, true)
     }
 

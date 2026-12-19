@@ -1121,8 +1121,28 @@ fn skip_pdf_ws_and_comments(mut input: &[u8]) -> &[u8] {
 }
 
 fn find_trailer_keyword(data: &[u8]) -> Option<usize> {
+    let mut scan_pos = 0usize;
+    let mut in_comment = false;
+    find_trailer_keyword_from(data, &mut scan_pos, &mut in_comment, false)
+}
+
+fn find_trailer_keyword_from(
+    data: &[u8],
+    scan_pos: &mut usize,
+    in_comment: &mut bool,
+    has_more: bool,
+) -> Option<usize> {
     const KW: &[u8] = b"trailer";
-    let mut i = 0;
+    let mut i = *scan_pos;
+    if *in_comment {
+        if let Some(nl) = data[i..].iter().position(|&b| b == b'\n' || b == b'\r') {
+            i += nl + 1;
+            *in_comment = false;
+        } else {
+            *scan_pos = data.len();
+            return None;
+        }
+    }
     while i + KW.len() <= data.len() {
         // Skip xref comment lines so the word "trailer" inside a comment is ignored.
         if data[i] == b'%' {
@@ -1130,18 +1150,26 @@ fn find_trailer_keyword(data: &[u8]) -> Option<usize> {
                 i += nl + 1;
                 continue;
             }
+            *in_comment = true;
+            *scan_pos = data.len();
             return None;
         }
         if data[i..].starts_with(KW) {
             let before_ok = i == 0 || is_pdf_ws(data[i - 1]);
             let after = data.get(i + KW.len()).copied();
+            if after.is_none() && has_more {
+                *scan_pos = i;
+                return None;
+            }
             let after_ok = after.is_none_or(|b| is_pdf_ws(b) || b == b'<' || b == b'%');
             if before_ok && after_ok {
+                *scan_pos = i;
                 return Some(i);
             }
         }
         i += 1;
     }
+    *scan_pos = i;
     None
 }
 
@@ -1153,6 +1181,9 @@ fn read_until_trailer_bytes<R: Read + Seek>(reader: &mut R) -> std::io::Result<V
     let mut data = Vec::with_capacity(CHUNK_SIZE);
     let mut total_read = 0usize;
     let mut found_end = false;
+    let mut scan_pos = 0usize;
+    let mut in_comment = false;
+    let mut trailer_pos: Option<usize> = None;
 
     loop {
         let prev_len = data.len();
@@ -1161,8 +1192,13 @@ fn read_until_trailer_bytes<R: Read + Seek>(reader: &mut R) -> std::io::Result<V
         data.truncate(prev_len + n);
         total_read += n;
 
-        if let Some(trailer_pos) = find_trailer_keyword(&data) {
-            let after_trailer = skip_pdf_ws_and_comments(&data[trailer_pos + b"trailer".len()..]);
+        let has_more = n > 0 && total_read < MAX_TOTAL;
+        if trailer_pos.is_none() {
+            trailer_pos = find_trailer_keyword_from(&data, &mut scan_pos, &mut in_comment, has_more);
+        }
+
+        if let Some(pos) = trailer_pos {
+            let after_trailer = skip_pdf_ws_and_comments(&data[pos + b"trailer".len()..]);
             if after_trailer.starts_with(b"<<") {
                 if let Ok((rest, Object::Dictionary(_))) = parse_object(after_trailer) {
                     if n == 0 || find_bytes(rest, b"startxref").is_some() || rest.len() > 20 {
@@ -1178,7 +1214,7 @@ fn read_until_trailer_bytes<R: Read + Seek>(reader: &mut R) -> std::io::Result<V
             }
         }
 
-        if n == 0 || total_read >= MAX_TOTAL {
+        if !has_more {
             break;
         }
     }
@@ -1884,5 +1920,26 @@ mod tests {
             panic!("expected stream");
         };
         assert_eq!(data.as_ref(), b"abc\r");
+    }
+
+    #[test]
+    fn test_read_until_trailer_bytes_across_multiple_chunks() {
+        let mut raw = b"% trailer ignored inside comment\n".to_vec();
+        // >600 KiB of xref rows spanning three 256 KiB read chunks.
+        let rows = 32_000usize;
+        raw.extend_from_slice(format!("xref\n0 {rows}\n").as_bytes());
+        for _ in 0..rows {
+            raw.extend_from_slice(b"0000000010 00000 n \n");
+        }
+        raw.extend_from_slice(
+            b"trailer\n<< /Size 32000 /Root 1 0 R /Links << /Shared [2 0 R] >> >>\nstartxref\n0\n%%EOF\n",
+        );
+        let mut cursor = std::io::Cursor::new(&raw);
+        let slice = read_until_trailer_bytes(&mut cursor).unwrap();
+        let mut scan_pos = 0usize;
+        let mut in_comment = false;
+        let pos = find_trailer_keyword_from(&slice, &mut scan_pos, &mut in_comment, false).unwrap();
+        assert!(slice[pos..].starts_with(b"trailer\n<< /Size 32000"));
+        assert!(find_bytes(&slice[pos..], b"startxref").is_some());
     }
 }

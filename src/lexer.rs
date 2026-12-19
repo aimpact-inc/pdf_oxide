@@ -326,7 +326,7 @@ fn parse_hex_string(input: &[u8]) -> IResult<&[u8], Token<'_>> {
 /// Trailing sentinel marking a non-UTF-8 raw PDF `/Name` encoded via
 /// ASCII + `U+E080..=U+E0FF` so `ObjectSerializer::write_name` can recover
 /// the original bytes while callers asking for UTF-8 metadata ignore it.
-const RAW_NAME_SENTINEL: char = '\u{FDD0}';
+pub(crate) const RAW_NAME_SENTINEL: char = '\u{FDD0}';
 
 /// Return `name` when it holds decoded UTF-8, or `""` when it carries the
 /// non-UTF-8 raw-byte encoding emitted by [`decode_name_bytes`].

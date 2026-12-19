@@ -275,7 +275,13 @@ impl ObjectSerializer {
             )
         };
         write!(w, "/")?;
-        if let Some(raw_encoded) = name.strip_suffix('\u{FDD0}') {
+        if let Some(raw_encoded) = name
+            .strip_suffix(crate::lexer::RAW_NAME_SENTINEL)
+            .filter(|s| {
+                s.chars()
+                    .all(|ch| (ch as u32) < 0x80 || (0xE080..=0xE0FF).contains(&(ch as u32)))
+            })
+        {
             for ch in raw_encoded.chars() {
                 let byte = if ('\u{E080}'..='\u{E0FF}').contains(&ch) {
                     (ch as u32 - 0xE000) as u8
@@ -701,6 +707,11 @@ mod tests {
         assert_eq!(
             s.serialize(&Object::Name("A<B>C%D(E)".to_string())),
             b"/A#3CB#3EC#25D#28E#29"
+        );
+        // Hand-built non-ASCII name ending in RAW_NAME_SENTINEL must not truncate codepoints.
+        assert_eq!(
+            s.serialize(&Object::Name("中\u{FDD0}".to_string())),
+            b"/#E4#B8#AD#EF#B7#90"
         );
     }
 }

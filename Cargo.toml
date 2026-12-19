@@ -590,6 +590,31 @@ harness = false
 name = "rust_bench"
 path = "bench/rust_bench.rs"
 
+[[bin]]
+name = "analyze_gaps"
+path = "src/bin/analyze_gaps.rs"
+required-features = ["cli-logging"]
+
+[[bin]]
+name = "debug_extraction"
+path = "src/bin/debug_extraction.rs"
+required-features = ["cli-logging"]
+
+[[bin]]
+name = "export_to_markdown"
+path = "src/bin/export_to_markdown.rs"
+required-features = ["cli-logging"]
+
+[[bin]]
+name = "validate_dataset"
+path = "src/bin/validate_dataset.rs"
+required-features = ["cli-logging"]
+
+[[bin]]
+name = "validate_structured"
+path = "src/bin/validate_structured.rs"
+required-features = ["cli-logging"]
+
 # ── v0.3.39 per-feature examples (examples/rust/09-new-features/) ─────────────
 [[example]]
 name = "showcase_barcode_svg"
